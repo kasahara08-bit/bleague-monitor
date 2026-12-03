@@ -13,8 +13,11 @@ TARGET_URLS = [
     "https://ticket.bleague.jp/clubs/bl/events/2aINBFWOTOMS5o9W9Ixc",
 ]
 
-# 検知するキーワード
-AVAILABLE_KEYWORDS = ["リセール", "購入する", "販売中", "チケットを探す"]
+# 枠内にこれらが出ていたら「買える・リセールあり」と判定するワード
+AVAILABLE_KEYWORDS = ["空席あり", "リセール", "残りわずか", "〇", "○", "△"]
+
+# 枠内にこれらが含まれていたら「売り切れ」とみなして除外するワード
+SOLD_OUT_KEYWORDS = ["空席なし", "予定枚数終了", "販売終了", "SOLD OUT", "完売", "受付終了"]
 
 def send_line_notification(message: str):
     url = "https://api.line.me/v2/bot/message/push"

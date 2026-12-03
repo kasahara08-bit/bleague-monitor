@@ -13,11 +13,11 @@ TARGET_URLS = [
     "https://ticket.bleague.jp/clubs/bl/events/2aINBFWOTOMS5o9W9Ixc",
 ]
 
-# 枠内にこれらが出ていたら「買える・リセールあり」と判定するワード
-AVAILABLE_KEYWORDS = ["空席あり", "リセール", "残りわずか", "〇", "○", "△"]
+# 売り切れ時に表示されるメッセージ
+SOLD_OUT_MESSAGE = "現在購入可能な席がありません"
 
-# 枠内にこれらが含まれていたら「売り切れ」とみなして除外するワード
-SOLD_OUT_KEYWORDS = ["空席なし", "予定枚数終了", "販売終了", "SOLD OUT", "完売", "受付終了"]
+# 復活したときに現れるボタン・文言（誤検知防止用の二重チェック）
+AVAILABLE_INDICATORS = ["チケットをさがす", "空席あり", "リセール", "チケットを購入"]
 
 def send_line_notification(message: str):
     url = "https://api.line.me/v2/bot/message/push"
@@ -33,9 +33,25 @@ def send_line_notification(message: str):
     res.raise_for_status()
     print("✅ LINEに通知を送りました！")
 
+def close_cookie_popup(page):
+    """「Cookie」と書かれた同意ダイアログだけを閉じる"""
+    try:
+        dialog = page.locator("[data-scope='dialog'][data-state='open'], [role='dialog']")
+        if dialog.count() > 0:
+            dialog_text = dialog.first.inner_text(timeout=1000)
+            if "Cookie" in dialog_text or "クッキー" in dialog_text:
+                for btn_word in ["すべて許可", "すべて同意", "同意する", "同意して閉じる", "OK"]:
+                    btn = dialog.locator(f"button:has-text('{btn_word}')").first
+                    if btn.count() > 0 and btn.is_visible():
+                        btn.click()
+                        print(f"🍪 Cookieポップアップを閉じました（{btn_word}）")
+                        time.sleep(2)
+                        return
+    except Exception:
+        pass
+
 def main():
     with sync_playwright() as p:
-        # クラウド（Linux）上で動かすため画面なしモードで起動
         browser = p.chromium.launch(
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage"]
@@ -50,22 +66,32 @@ def main():
         for url in TARGET_URLS:
             try:
                 print(f"チェック中: {url}")
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                page.goto(url, wait_until="domcontentloaded", timeout=45000)
                 time.sleep(5)
+                close_cookie_popup(page)
 
                 body_text = page.inner_text("body")
-                found_words = [w for w in AVAILABLE_KEYWORDS if w in body_text]
 
-                if found_words:
-                    print(f"🎉 検知しました！: {found_words}")
-                    msg = (
-                        f"🎫 チケット・リセール情報を検知しました！\n"
-                        f"検知ワード: {', '.join(found_words)}\n\n"
-                        f"今すぐ確認：\n{url}"
-                    )
-                    send_line_notification(msg)
+                # ページ自体が正しく読み込まれているか確認（通信エラー画面などの誤検知防止）
+                if len(body_text.strip()) < 100:
+                    print("⚠️ ページの読み込みが不完全なためスキップします")
+                    continue
+
+                if SOLD_OUT_MESSAGE in body_text:
+                    print(f"変化なし（「{SOLD_OUT_MESSAGE}」のまま）")
                 else:
-                    print("変化なし")
+                    # 売り切れ表示が消えて、購入ボタンや空席表示が出ているか確認
+                    found = [w for w in AVAILABLE_INDICATORS if w in body_text]
+                    if found:
+                        print(f"🎉 空席・リセール復活を検知しました！: {found}")
+                        msg = (
+                            f"🎫 チケットの空席・リセールが復活しました！\n"
+                            f"（「{SOLD_OUT_MESSAGE}」が解除されました）\n\n"
+                            f"今すぐ購入画面へ：\n{url}"
+                        )
+                        send_line_notification(msg)
+                    else:
+                        print("変化なし（購入可能ボタン未表示）")
             except Exception as e:
                 print(f"⚠️ エラー: {e}")
 

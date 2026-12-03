@@ -1,0 +1,31 @@
+name: B.LEAGUE Ticket Monitor
+
+on:
+  schedule:
+    # 約5分おきに自動実行（UTC基準）
+    - cron: '*/5 * * * *'
+  # 手動でテスト実行できるようにするボタンを有効化
+  workflow_dispatch:
+
+jobs:
+  check-tickets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: リポジトリのコードを取得
+        uses: actions/checkout@v4
+
+      - name: Pythonのセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Playwrightとブラウザのインストール
+        run: |
+          pip install playwright requests
+          playwright install chromium
+
+      - name: チケット監視スクリプトを実行
+        env:
+          LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: python check.py

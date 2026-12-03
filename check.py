@@ -14,7 +14,7 @@ TARGET_URLS = [
 ]
 
 # 検知するキーワード
-AVAILABLE_KEYWORDS = ["リセール", "購入する", "販売中", "空席あり", "残りわずか"]
+AVAILABLE_KEYWORDS = ["リセール", "購入する", "販売中", "空席あり", "チケットを探す"]
 
 def send_line_notification(message: str):
     url = "https://api.line.me/v2/bot/message/push"

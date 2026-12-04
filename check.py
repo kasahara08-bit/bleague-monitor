@@ -380,6 +380,7 @@ def main():
             f"🎯 監視対象: 指定2URL・全席種（売切れからの復活を5分おきに監視中）"
         )
         send_discord(heartbeat_msg)
+        send_line(heartbeat_msg)
         new_state["_last_heartbeat_date"] = today_str
         print(f"💚 本日（{today_str}）の生存確認通知を送信しました")
 

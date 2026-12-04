@@ -8,14 +8,12 @@ from playwright.sync_api import sync_playwright
 LINE_CHANNEL_ACCESS_TOKEN = os.environ["LINE_TOKEN"]
 LINE_USER_ID = os.environ["LINE_USER_ID"]
 
-# 監視したい試合ページのURLリスト（千葉ジェッツ・越谷アルファーズなど）
 TARGET_URLS = [
-    "https://ticket.bleague.jp/clubs/cj/events",
-    "https://ticket.bleague.jp/clubs/ka/events",
+    "https://ticket.bleague.jp/clubs/cj/events/cXLgoYboSRTraLvwM6To",
+    "https://ticket.bleague.jp/clubs/bl/events/2aINBFWOTOMS5o9W9Ixc",
 ]
 
-# 「販売中ではない（空きなし）」と判定する文言
-NO_SEAT_WORDS = [
+SOLD_OUT_MESSAGES = [
     "現在購入可能な席がありません",
     "予定枚数終了",
     "販売終了",
@@ -63,7 +61,6 @@ def close_cookie_popup(page):
 
 
 def extract_match_details(text: str, page_title: str) -> str:
-    """ページ内のテキストから日付・曜日・時間・対戦カードを抽出する"""
     lines = [normalize_text(line) for line in text.splitlines() if normalize_text(line)]
 
     date_str = ""
@@ -147,14 +144,20 @@ def main():
         )
         page = context.new_page()
 
-        for url in TARGET_URLS:
+        for idx, url in enumerate(TARGET_URLS, start=1):
             try:
-                print(f"\nチェック中: {url}")
+                print(f"\n--- {idx} / {len(TARGET_URLS)} 試合目をチェック中 ---")
+                print(f"URL: {url}")
                 page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 time.sleep(4)
                 close_cookie_popup(page)
 
-                # 画面下部の要素まで読み込むため軽くスクロール
+                search_btn = page.locator("button:has-text('チケットをさがす'), a:has-text('チケットをさがす')").first
+                if search_btn.count() > 0 and search_btn.is_visible():
+                    search_btn.click()
+                    print("   👉 「チケットをさがす」をクリックしました")
+                    time.sleep(3)
+
                 for _ in range(5):
                     page.mouse.wheel(0, 800)
                     time.sleep(0.4)
@@ -162,31 +165,31 @@ def main():
                 body_text = normalize_text(page.inner_text("body"))
                 page_title = page.title()
                 match_info = extract_match_details(body_text, page_title)
+                print(f"対象試合: {match_info}")
 
-                # 「確認する」「チケットをさがす」「空席あり」「残りわずか」など購入導線があるか判定
-                has_no_seat = any(word in body_text for word in NO_SEAT_WORDS)
-                has_available_btn = any(
+                is_sold_out = any(word in body_text for word in SOLD_OUT_MESSAGES)
+                has_buy_flow = any(
                     ok in body_text
-                    for ok in ["空席あり", "残りわずか", "チケットをさがす", "円/枚"]
+                    for ok in ["チケット購入に進む", "席種からさがす", "空席あり", "残りわずか", "円/枚"]
                 )
 
-                if has_available_btn and not has_no_seat:
-                    print(f"🎉 空席・販売を検知しました！: {match_info}")
+                if has_buy_flow and not is_sold_out:
+                    print(f"🎉 空席・リセールを検知しました！: {match_info}")
                     msg_lines = [
-                        "🏀【B.LEAGUEチケット】空席・販売を検知しました！",
+                        "🏀【B.LEAGUEチケット】空席・リセールを検知しました！",
                         "",
                         "【試合情報】",
                         match_info,
                         "",
-                        "【購入・確認ページ】",
+                        "【購入画面】",
                         url,
                     ]
                     send_line_notification("\n".join(msg_lines))
                 else:
-                    print(f"   ✅ 空席なし（変化なし）: {match_info}")
+                    print("   ✅ 購入可能な席なし（変化なし）")
 
             except Exception as e:
-                print(f"⚠️ チェック中にエラー ({url}): {e}")
+                print(f"⚠️ {idx}試合目のチェック中にエラー ({url}): {e}")
 
             time.sleep(2)
 

@@ -20,7 +20,7 @@ TARGET_URLS = [
 STATE_FILE = "state.json"
 
 # 生存確認（ヘルスチェック）を送る日本時間の「時」（8 = 毎朝8時以降の初回巡回時に1日1回送信）
-HEARTBEAT_HOUR = 8
+HEARTBEAT_HOUR = 10
 
 SOLD_OUT_WORDS = [
     "売切れ", "売り切れ", "空席なし", "予定枚数終了",

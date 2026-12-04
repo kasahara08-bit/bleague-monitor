@@ -11,19 +11,13 @@ LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_TOKEN", "")
 LINE_USER_ID = os.environ.get("LINE_USER_ID", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 
-BASE_URL = "https://ticket.bleague.jp/clubs/ir/events"
+# 監視する試合URLリスト
+TARGET_URLS = [
+    "https://ticket.bleague.jp/clubs/cj/events/cXLgoYboSRTraLvwM6To",
+    "https://ticket.bleague.jp/clubs/bl/events/2aINBFWOTOMS5o9W9Ixc",
+]
+
 STATE_FILE = "state.json"
-
-SEAT_LABELS = {
-    "コートエンド席3 1列": "1️⃣ HOME側エンド※ベンチ側 1列",
-    "コートエンド席4 1列": "2️⃣ HOME側エンド※サイド側 1列",
-    "コートサイド席5 1列": "3️⃣ コートサイド 1列",
-    "コートエンド席6 1列": "4️⃣ AWEY側エンド※サイド側 1列",
-    "コートエンド席7 1列": "5️⃣ AWEY側エンド※ベンチ側 1列",
-}
-
-# 通知対象にする番号（4・5番も通知に戻したい場合はここに追加）
-ACTIVE_PREFIXES = ("1️⃣", "2️⃣", "3️⃣")
 
 # 生存確認（ヘルスチェック）を送る日本時間の「時」（10 = 毎朝10時以降の初回巡回時に1日1回送信）
 HEARTBEAT_HOUR = 10
@@ -33,24 +27,48 @@ SOLD_OUT_WORDS = [
     "販売終了", "SOLD OUT", "完売", "受付終了"
 ]
 
+AVAILABLE_WORDS = [
+    "円/枚", "円/グループ", "残りわずか", "空席あり", "リセール"
+]
+
+# 席種名ではない画面上のボタン・見出し等を除外するリスト
+IGNORE_SEAT_NAMES = [
+    "条件を確定して席種一覧に進む", "チケットをさがす", "チケット購入に進む",
+    "席種からさがす", "座席を選択する", "席種一覧", "販売状況", "料金",
+    "戻る", "閉じる", "次へ", "ログイン", "会員登録", "カートを見る"
+]
+
 
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+                data = json.load(f)
+                print(f"📂 前回の履歴を読み込みました: {data}")
+                return data
+        except Exception as e:
+            print(f"⚠️ 履歴読み込みエラー: {e}")
             return {}
+    print("📂 初回実行のため履歴ファイルがまだありません")
     return {}
 
 
 def save_state(state: dict):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+    print(f"💾 最新の履歴を保存しました: {state}")
 
 
 def normalize_text(text: str) -> str:
     return unicodedata.normalize("NFKC", text).strip()
+
+
+def extract_event_id(url: str, fallback_index: int) -> str:
+    """URLから試合固有のIDを取り出す"""
+    match = re.search(r"/events/([^/?#]+)", url)
+    if match:
+        return match.group(1)
+    return f"event_{fallback_index + 1}"
 
 
 def send_line(message: str):
@@ -104,8 +122,7 @@ def close_cookie_popup(page):
         pass
 
 
-def extract_match_details(text: str, match_index: int) -> str:
-    """試合専用ページ内のテキストから、その試合だけの日付・曜日・時間・対戦チームを抽出する"""
+def extract_match_details(text: str, url: str) -> str:
     lines = [normalize_text(line) for line in text.splitlines() if normalize_text(line)]
 
     date_str = ""
@@ -163,11 +180,11 @@ def extract_match_details(text: str, match_index: int) -> str:
     if home_team and away_team:
         parts.append(f"🆚 {home_team} vs {away_team}")
     elif away_team:
-        parts.append(f"🆚 茨城 vs {away_team}")
+        parts.append(f"🆚 vs {away_team}")
 
     if parts:
-        return " ｜ ".join(parts) + f"（一覧{match_index + 1}番目）"
-    return f"一覧{match_index + 1}番目の試合"
+        return " ｜ ".join(parts)
+    return url
 
 
 def click_button_by_text(page, text: str, timeout: int = 8000) -> bool:
@@ -196,36 +213,48 @@ def click_button_by_text(page, text: str, timeout: int = 8000) -> bool:
             return False
 
 
-def check_target_seats_from_lines(page) -> dict:
-    for _ in range(8):
-        page.mouse.wheel(0, 800)
-        time.sleep(0.5)
+def is_valid_seat_name(text: str) -> bool:
+    """直前の行が席種名として妥当かどうかを判定する"""
+    if not text or len(text) < 2 or len(text) > 40:
+        return False
+    if text in IGNORE_SEAT_NAMES:
+        return False
+    if any(w in text for w in SOLD_OUT_WORDS + AVAILABLE_WORDS):
+        return False
+    if re.fullmatch(r"[\d,円/枚グループ\s\-〜~()（）]+", text):
+        return False
+    return True
 
-    body_lines = [line.strip() for line in page.inner_text("body").splitlines() if line.strip()]
+
+def check_all_seats_from_lines(page) -> dict:
+    """席種に関わらず、画面上で購入可能になっているすべての席種を検出する"""
+    for _ in range(10):
+        page.mouse.wheel(0, 800)
+        time.sleep(0.4)
+
+    body_lines = [normalize_text(line) for line in page.inner_text("body").splitlines() if normalize_text(line)]
     print(f"   📄 読み込んだ画面行数: {len(body_lines)} 行")
     detected = {}
 
     for idx, line in enumerate(body_lines):
-        clean_line = normalize_text(line)
-        clean_no_space = clean_line.replace(" ", "")
+        if any(ok in line for ok in AVAILABLE_WORDS) and not any(ng in line for ng in SOLD_OUT_WORDS):
+            seat_name = ""
+            status_parts = [line]
 
-        for seat, display_label in SEAT_LABELS.items():
-            if not display_label.startswith(ACTIVE_PREFIXES):
-                continue
+            if idx - 1 >= 0 and is_valid_seat_name(body_lines[idx - 1]):
+                seat_name = body_lines[idx - 1]
+                if idx + 1 < len(body_lines) and any(ok in body_lines[idx + 1] for ok in AVAILABLE_WORDS):
+                    status_parts.append(body_lines[idx + 1])
+            elif idx - 2 >= 0 and is_valid_seat_name(body_lines[idx - 2]):
+                prev_1 = body_lines[idx - 1]
+                if not any(ng in prev_1 for ng in SOLD_OUT_WORDS):
+                    seat_name = body_lines[idx - 2]
+                    status_parts = [prev_1, line]
 
-            if seat in clean_line or seat.replace(" ", "") in clean_no_space:
-                next_1 = body_lines[idx + 1] if idx + 1 < len(body_lines) else ""
-                next_2 = body_lines[idx + 2] if idx + 2 < len(body_lines) else ""
-
-                print(f"      ・確認: {seat} → [{next_1} / {next_2}]")
-
-                if any(ng in next_1 for ng in SOLD_OUT_WORDS):
-                    continue
-
-                check_pair = normalize_text(f"{next_1} {next_2}")
-                ok_words = ["円/枚", "円/グループ", "残りわずか", "空席あり", "リセール"]
-                if any(ok in check_pair for ok in ok_words):
-                    detected[display_label] = f"{display_label}（{next_1} {next_2}）"
+            if seat_name and seat_name not in detected:
+                status_text = " ".join(status_parts)
+                detected[seat_name] = f"🎫 {seat_name}（{status_text}）"
+                print(f"      ・空席検知: {seat_name} → [{status_text}]")
 
     return detected
 
@@ -235,6 +264,7 @@ def main():
     new_state = {}
     jst = timezone(timedelta(hours=9))
     checked_matches_count = 0
+    total_matches = len(TARGET_URLS)
     monitored_matches = []
 
     with sync_playwright() as p:
@@ -254,31 +284,19 @@ def main():
         )
         page = context.new_page()
 
-        print(f"一覧ページを開きます: {BASE_URL}")
-        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(4)
-        close_cookie_popup(page)
-
-        confirm_buttons = page.locator("button:has-text('確認する'), a:has-text('確認する')")
-        total_matches = confirm_buttons.count()
-        print(f"見つかった試合数（確認するボタン）: {total_matches} 件")
-
-        for i in range(total_matches):
-            match_key = f"match_{i + 1}"
-            prev_labels = set(prev_state.get(match_key, []))
+        for i, target_url in enumerate(TARGET_URLS):
+            event_id = extract_event_id(target_url, i)
+            prev_seats = set(prev_state.get(event_id, []))
 
             try:
-                print(f"\n--- {i + 1} / {total_matches} 試合目をチェック中 ---")
-                page.goto(BASE_URL, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(3)
+                print(f"\n--- {i + 1} / {total_matches} 試合目をチェック中 ({event_id}) ---")
+                print(f"URL: {target_url}")
+                page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(4)
                 close_cookie_popup(page)
 
-                btn = page.locator("button:has-text('確認する'), a:has-text('確認する')").nth(i)
-                btn.click()
-                time.sleep(4)
-
                 detail_body = page.inner_text("body")
-                match_info = extract_match_details(detail_body, i)
+                match_info = extract_match_details(detail_body, target_url)
                 print(f"対象試合: {match_info}")
 
                 steps = [
@@ -296,38 +314,34 @@ def main():
                         break
 
                 if not step_success:
-                    new_state[match_key] = list(prev_labels)
-                    monitored_matches.append(f"・{match_info}（⏭️ 販売前またはスキップ）")
+                    new_state[event_id] = list(prev_seats)
+                    monitored_matches.append(f"・{match_info}（⚠️ 席種一覧に到達不可）")
                     continue
 
                 time.sleep(3)
                 checked_matches_count += 1
-                current_hits = check_target_seats_from_lines(page)
-                current_labels = set(current_hits.keys())
-                new_state[match_key] = sorted(list(current_labels))
+                current_hits = check_all_seats_from_lines(page)
+                current_seats = set(current_hits.keys())
+                new_state[event_id] = sorted(list(current_seats))
 
-                status_summary = f"空席あり: {', '.join(sorted(list(current_labels)))}" if current_labels else "売切れ"
+                status_summary = f"空席 {len(current_seats)} 席種" if current_seats else "売切れ"
                 monitored_matches.append(f"・{match_info}（{status_summary}）")
 
-                newly_opened = sorted(list(current_labels - prev_labels))
-                already_opened = sorted(list(current_labels & prev_labels))
+                newly_opened = sorted(list(current_seats - prev_seats))
+                already_opened = sorted(list(current_seats & prev_seats))
 
-                if current_labels:
+                if newly_opened:
                     current_url = page.url
                     detected_time = datetime.now(jst).strftime("%Y/%m/%d %H:%M:%S")
 
-                    print(f"🎉 指定席を検知しました！: {sorted(list(current_labels))}")
+                    print(f"🎉 新規の空席を検知しました！: {newly_opened}")
 
-                    if newly_opened:
-                        title = "🏀【茨城ロボッツ】✨新規空席あり✨ チケット検知！"
-                        seat_lines = []
-                        for lbl in newly_opened:
-                            seat_lines.append(f"🆕【新規】{current_hits[lbl]}")
-                        for lbl in already_opened:
-                            seat_lines.append(f"・{current_hits[lbl]}")
-                    else:
-                        title = "🏀【茨城ロボッツ】指定席の空き・リセールを検知しました！"
-                        seat_lines = [f"・{current_hits[lbl]}" for lbl in already_opened]
+                    title = "🏀【Bリーグ・全席種監視】✨新規空席あり✨ チケット検知！"
+                    seat_lines = []
+                    for s in newly_opened:
+                        seat_lines.append(f"🆕【新規】{current_hits[s]}")
+                    for s in already_opened:
+                        seat_lines.append(f"・{current_hits[s]}")
 
                     msg_lines = [
                         title,
@@ -336,29 +350,24 @@ def main():
                         "【試合情報】",
                         match_info,
                         "",
-                        "【対象席種】",
+                        "【購入可能な席種】",
                         "\n".join(seat_lines),
                         "",
                         "【購入画面】",
                         current_url,
                     ]
                     message = "\n".join(msg_lines)
-
-                    # Discord は空席がある限り毎回通知
                     send_discord(message)
-
-                    # LINE は新規が出たときだけ通知
-                    if newly_opened:
-                        send_line(message)
-                    else:
-                        print("   ℹ️ LINEは新規なしのため通知スキップ（Discordのみ送信）")
+                    send_line(message)
+                elif current_seats:
+                    print(f"   ℹ️ 空席継続中（新規なしのため通知スキップ）: {len(current_seats)} 席種")
                 else:
-                    print("   ✅ 席種一覧まで到達・指定席はすべて「売切れ」（変化なし）")
+                    print("   ✅ 席種一覧まで到達・全席種「売切れ」（変化なし）")
 
             except Exception as e:
-                print(f"⚠️ {i + 1}試合目のチェック中にエラー: {e}")
-                new_state[match_key] = list(prev_labels)
-                monitored_matches.append(f"・一覧{i + 1}番目の試合（⚠️ エラー）")
+                print(f"⚠️ {i + 1}試合目のチェック中にエラー ({event_id}): {e}")
+                new_state[event_id] = list(prev_seats)
+                monitored_matches.append(f"・{target_url}（⚠️ エラー）")
 
             time.sleep(2)
 
@@ -372,15 +381,14 @@ def main():
     if now_jst.hour >= HEARTBEAT_HOUR and last_heartbeat != today_str:
         matches_text = "\n".join(monitored_matches) if monitored_matches else "・取得なし"
         heartbeat_msg = (
-            f"💚【茨城ロボッツ監視・生存確認】正常に稼働中です\n"
+            f"💚【Bリーグ全席種監視・生存確認】正常に稼働中です\n"
             f"⏰ 確認時刻: {now_jst.strftime('%Y/%m/%d %H:%M:%S')}\n"
             f"📋 チェック完了: {checked_matches_count} / {total_matches} 件\n"
-            f"🎯 監視対象: 1️⃣〜3️⃣（5分おきに監視中）\n\n"
+            f"🎯 監視対象: 全席種（売切れからの復活を5分おきに監視中）\n\n"
             f"【監視中の試合一覧】\n"
             f"{matches_text}"
         )
         send_discord(heartbeat_msg)
-        send_line(heartbeat_msg)
         new_state["_last_heartbeat_date"] = today_str
         print(f"💚 本日（{today_str}）の生存確認通知を送信しました")
     elif last_heartbeat:

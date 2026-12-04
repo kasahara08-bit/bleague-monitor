@@ -1,4 +1,4 @@
-name: Ibaraki Robots Ticket Monitor
+name: B.League Ticket Monitor
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: obots-monitor-group
+  group: bleague-monitor-group
   cancel-in-progress: false
 
 jobs:

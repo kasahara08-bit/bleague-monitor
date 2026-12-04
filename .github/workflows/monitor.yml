@@ -1,11 +1,16 @@
-name: B.LEAGUE Ticket Monitor
+name: Ibaraki Robots Ticket Monitor
 
 on:
   schedule:
-    # 約5分おきに自動実行（UTC基準）
     - cron: '*/5 * * * *'
-  # 手動でテスト実行できるようにするボタンを有効化
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: obots-monitor-group
+  cancel-in-progress: false
 
 jobs:
   check-tickets:
@@ -24,8 +29,20 @@ jobs:
           pip install playwright requests
           playwright install chromium
 
-      - name: チケット監視スクリプトを実行
+      - name: チケット空き状況をチェック
         env:
           LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: python check.py
+
+      - name: 通知履歴（state.json）を保存
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Update seat state"
+            git pull --rebase origin main || git pull --rebase origin master
+            git push
+          fi

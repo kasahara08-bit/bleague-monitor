@@ -11,7 +11,12 @@ LINE_CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_TOKEN", "")
 LINE_USER_ID = os.environ.get("LINE_USER_ID", "")
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK", "")
 
-BASE_URL = "https://ticket.bleague.jp/clubs/ir/events"
+# 監視する試合URLリスト
+TARGET_URLS = [
+    "https://ticket.bleague.jp/clubs/cj/events/cXLgoYboSRTraLvwM6To",
+    "https://ticket.bleague.jp/clubs/bl/events/2aINBFWOTOMS5o9W9Ixc",
+]
+
 STATE_FILE = "state.json"
 
 # 生存確認（ヘルスチェック）を送る日本時間の「時」（8 = 毎朝8時以降の初回巡回時に1日1回送信）
@@ -59,11 +64,11 @@ def normalize_text(text: str) -> str:
 
 
 def extract_event_id(url: str, fallback_index: int) -> str:
-    """URLから試合固有のID（例: QXSqKYxVn6xVqjfBKt3p）を取り出す"""
+    """URLから試合固有のIDを取り出す"""
     match = re.search(r"/events/([^/?#]+)", url)
     if match:
         return match.group(1)
-    return f"match_{fallback_index + 1}"
+    return f"event_{fallback_index + 1}"
 
 
 def send_line(message: str):
@@ -117,7 +122,7 @@ def close_cookie_popup(page):
         pass
 
 
-def extract_match_details(text: str, match_index: int) -> str:
+def extract_match_details(text: str, url: str) -> str:
     lines = [normalize_text(line) for line in text.splitlines() if normalize_text(line)]
 
     date_str = ""
@@ -152,7 +157,7 @@ def extract_match_details(text: str, match_index: int) -> str:
             for j in range(1, 3):
                 if i + j < len(lines):
                     cand = lines[i + j]
-                    if cand not in ["確認する", "空席あり", "売切れ", "チケットをさがす"]:
+                    if cand not in ["確認する", "空席あり", "売切れ", "AWAY", "チケットをさがす"]:
                         away_team = cand
                         break
 
@@ -175,11 +180,11 @@ def extract_match_details(text: str, match_index: int) -> str:
     if home_team and away_team:
         parts.append(f"🆚 {home_team} vs {away_team}")
     elif away_team:
-        parts.append(f"🆚 茨城 vs {away_team}")
+        parts.append(f"🆚 vs {away_team}")
 
     if parts:
-        return " ｜ ".join(parts) + f"（一覧{match_index + 1}番目）"
-    return f"一覧{match_index + 1}番目の試合"
+        return " ｜ ".join(parts)
+    return url
 
 
 def click_button_by_text(page, text: str, timeout: int = 8000) -> bool:
@@ -232,9 +237,7 @@ def check_all_seats_from_lines(page) -> dict:
     detected = {}
 
     for idx, line in enumerate(body_lines):
-        # 価格（円/枚）や空席ステータス（空席あり・残りわずか・リセール）の行を探す
         if any(ok in line for ok in AVAILABLE_WORDS) and not any(ng in line for ng in SOLD_OUT_WORDS):
-            # 1行上または2行上の「席種名」を特定する
             seat_name = ""
             status_parts = [line]
 
@@ -258,9 +261,10 @@ def check_all_seats_from_lines(page) -> dict:
 
 def main():
     prev_state = load_state()
-    new_state = dict(prev_state)
+    new_state = {}
     jst = timezone(timedelta(hours=9))
     checked_matches_count = 0
+    total_matches = len(TARGET_URLS)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -279,33 +283,20 @@ def main():
         )
         page = context.new_page()
 
-        print(f"一覧ページを開きます: {BASE_URL}")
-        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=30000)
-        time.sleep(4)
-        close_cookie_popup(page)
+        for i, target_url in enumerate(TARGET_URLS):
+            event_id = extract_event_id(target_url, i)
+            prev_seats = set(prev_state.get(event_id, []))
 
-        confirm_buttons = page.locator("button:has-text('確認する'), a:has-text('確認する')")
-        total_matches = confirm_buttons.count()
-        print(f"見つかった試合数（確認するボタン）: {total_matches} 件")
-
-        for i in range(total_matches):
-            event_id = f"match_{i + 1}"
             try:
-                print(f"\n--- {i + 1} / {total_matches} 試合目をチェック中 ---")
-                page.goto(BASE_URL, wait_until="domcontentloaded", timeout=30000)
-                time.sleep(3)
+                print(f"\n--- {i + 1} / {total_matches} 試合目をチェック中 ({event_id}) ---")
+                print(f"URL: {target_url}")
+                page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(4)
                 close_cookie_popup(page)
 
-                btn = page.locator("button:has-text('確認する'), a:has-text('確認する')").nth(i)
-                btn.click()
-                time.sleep(4)
-
-                event_id = extract_event_id(page.url, i)
-                prev_seats = set(prev_state.get(event_id, []))
-
                 detail_body = page.inner_text("body")
-                match_info = extract_match_details(detail_body, i)
-                print(f"対象試合 ({event_id}): {match_info}")
+                match_info = extract_match_details(detail_body, target_url)
+                print(f"対象試合: {match_info}")
 
                 steps = [
                     "チケットをさがす",
@@ -322,6 +313,7 @@ def main():
                         break
 
                 if not step_success:
+                    new_state[event_id] = list(prev_seats)
                     continue
 
                 time.sleep(3)
@@ -339,7 +331,7 @@ def main():
 
                     print(f"🎉 新規の空席を検知しました！: {newly_opened}")
 
-                    title = "🏀【茨城ロボッツ・全席種監視】✨新規空席あり✨ チケット検知！"
+                    title = "🏀【Bリーグ・全席種監視】✨新規空席あり✨ チケット検知！"
                     seat_lines = []
                     for s in newly_opened:
                         seat_lines.append(f"🆕【新規】{current_hits[s]}")
@@ -369,6 +361,7 @@ def main():
 
             except Exception as e:
                 print(f"⚠️ {i + 1}試合目のチェック中にエラー ({event_id}): {e}")
+                new_state[event_id] = list(prev_seats)
 
             time.sleep(2)
 
@@ -381,10 +374,10 @@ def main():
 
     if now_jst.hour >= HEARTBEAT_HOUR and last_heartbeat != today_str:
         heartbeat_msg = (
-            f"💚【全席種監視・生存確認】正常に稼働中です\n"
+            f"💚【Bリーグ全席種監視・生存確認】正常に稼働中です\n"
             f"⏰ 確認時刻: {now_jst.strftime('%Y/%m/%d %H:%M:%S')}\n"
             f"📋 チェック完了試合数: {checked_matches_count} / {total_matches} 件\n"
-            f"🎯 監視対象: 全席種（売切れからの復活を5分おきに監視中）"
+            f"🎯 監視対象: 指定2URL・全席種（売切れからの復活を5分おきに監視中）"
         )
         send_discord(heartbeat_msg)
         new_state["_last_heartbeat_date"] = today_str

@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone, timedelta
 import unicodedata
 import requests
 from playwright.sync_api import sync_playwright
@@ -233,6 +234,7 @@ def check_target_seats_from_lines(page) -> dict:
 def main():
     prev_state = load_state()
     new_state = dict(prev_state)
+    jst = timezone(timedelta(hours=9))
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -302,27 +304,26 @@ def main():
                 current_labels = set(current_hits.keys())
                 new_state[event_id] = sorted(list(current_labels))
 
-                if current_labels:
-                    current_url = page.url
-                    newly_opened = sorted(list(current_labels - prev_labels))
-                    already_opened = sorted(list(current_labels & prev_labels))
+                newly_opened = sorted(list(current_labels - prev_labels))
+                already_opened = sorted(list(current_labels & prev_labels))
 
-                    print(f"🎉 指定席を検知しました！: {sorted(list(current_labels))}")
+                if newly_opened:
+                    current_url = page.url
+                    detected_time = datetime.now(jst).strftime("%Y/%m/%d %H:%M:%S")
+
+                    print(f"🎉 新規の指定席を検知しました！: {newly_opened}")
                     print(f"   (前回: {sorted(list(prev_labels))} / 新規: {newly_opened})")
 
-                    if newly_opened:
-                        title = "🏀【茨城ロボッツ】✨新規空席あり✨ チケット検知！"
-                        seat_lines = []
-                        for lbl in newly_opened:
-                            seat_lines.append(f"🆕【新規】{current_hits[lbl]}")
-                        for lbl in already_opened:
-                            seat_lines.append(f"・{current_hits[lbl]}")
-                    else:
-                        title = "🏀【茨城ロボッツ】指定席の空き・リセールを検知しました！"
-                        seat_lines = [f"・{current_hits[lbl]}" for lbl in already_opened]
+                    title = "🏀【茨城ロボッツ】✨新規空席あり✨ チケット検知！"
+                    seat_lines = []
+                    for lbl in newly_opened:
+                        seat_lines.append(f"🆕【新規】{current_hits[lbl]}")
+                    for lbl in already_opened:
+                        seat_lines.append(f"・{current_hits[lbl]}")
 
                     msg_lines = [
                         title,
+                        f"⏰ 検知時刻: {detected_time}",
                         "",
                         "【試合情報】",
                         match_info,
@@ -334,6 +335,8 @@ def main():
                         current_url,
                     ]
                     send_notifications("\n".join(msg_lines))
+                elif current_labels:
+                    print(f"   ℹ️ 空席継続中（新規なしのため通知スキップ）: {sorted(list(current_labels))}")
                 else:
                     print("   ✅ 席種一覧まで到達・指定席はすべて「売切れ」（変化なし）")
 

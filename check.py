@@ -1,23 +1,33 @@
 import os
+import re
 import time
+import unicodedata
 import requests
 from playwright.sync_api import sync_playwright
 
-# GitHub Secrets（金庫）からLINEの情報を安全に読み込む
 LINE_CHANNEL_ACCESS_TOKEN = os.environ["LINE_TOKEN"]
 LINE_USER_ID = os.environ["LINE_USER_ID"]
 
-# 監視したいURLリスト
+# 監視したい試合ページのURLリスト（千葉ジェッツ・越谷アルファーズなど）
 TARGET_URLS = [
-    "https://ticket.bleague.jp/clubs/cj/events/cXLgoYboSRTraLvwM6To",
-    "https://ticket.bleague.jp/clubs/bl/events/2aINBFWOTOMS5o9W9Ixc",
+    "https://ticket.bleague.jp/clubs/cj/events",
+    "https://ticket.bleague.jp/clubs/ka/events",
 ]
 
-# 売り切れ時に表示されるメッセージ
-SOLD_OUT_MESSAGE = "現在購入可能な席がありません"
+# 「販売中ではない（空きなし）」と判定する文言
+NO_SEAT_WORDS = [
+    "現在購入可能な席がありません",
+    "予定枚数終了",
+    "販売終了",
+    "SOLD OUT",
+    "完売",
+    "受付終了",
+]
 
-# 復活したときに現れるボタン・文言（誤検知防止用の二重チェック）
-AVAILABLE_INDICATORS = ["チケットをさがす", "空席あり", "リセール", "チケットを購入"]
+
+def normalize_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).strip()
+
 
 def send_line_notification(message: str):
     url = "https://api.line.me/v2/bot/message/push"
@@ -33,14 +43,15 @@ def send_line_notification(message: str):
     res.raise_for_status()
     print("✅ LINEに通知を送りました！")
 
+
 def close_cookie_popup(page):
-    """「Cookie」と書かれた同意ダイアログだけを閉じる"""
     try:
         dialog = page.locator("[data-scope='dialog'][data-state='open'], [role='dialog']")
         if dialog.count() > 0:
             dialog_text = dialog.first.inner_text(timeout=1000)
             if "Cookie" in dialog_text or "クッキー" in dialog_text:
-                for btn_word in ["すべて許可", "すべて同意", "同意する", "同意して閉じる", "OK"]:
+                words = ["すべて許可", "すべて同意", "同意する", "同意して閉じる", "OK"]
+                for btn_word in words:
                     btn = dialog.locator(f"button:has-text('{btn_word}')").first
                     if btn.count() > 0 and btn.is_visible():
                         btn.click()
@@ -50,54 +61,137 @@ def close_cookie_popup(page):
     except Exception:
         pass
 
+
+def extract_match_details(text: str, page_title: str) -> str:
+    """ページ内のテキストから日付・曜日・時間・対戦カードを抽出する"""
+    lines = [normalize_text(line) for line in text.splitlines() if normalize_text(line)]
+
+    date_str = ""
+    day_str = ""
+    time_str = ""
+    home_team = ""
+    away_team = ""
+
+    for i, line in enumerate(lines):
+        if not date_str and re.search(r"^(\d{1,2}/\d{1,2}|\d{1,2}月\d{1,2}日)", line):
+            date_match = re.search(r"(\d{1,2}/\d{1,2}|\d{1,2}月\d{1,2}日)", line)
+            if date_match:
+                date_str = date_match.group(1)
+
+            nearby = " ".join(lines[i : min(len(lines), i + 4)])
+            day_match = re.search(r"[月火水木金土日]", nearby)
+            if day_match:
+                day_str = f"({day_match.group(0)})"
+            time_match = re.search(r"\d{1,2}:\d{2}", nearby)
+            if time_match:
+                time_str = time_match.group(0)
+
+        if not home_team and line.upper() == "HOME":
+            for j in range(1, 3):
+                if i + j < len(lines):
+                    cand = lines[i + j]
+                    if cand not in ["確認する", "空席あり", "売切れ", "AWAY", "チケットをさがす"]:
+                        home_team = cand
+                        break
+
+        if not away_team and line.upper() == "AWAY":
+            for j in range(1, 3):
+                if i + j < len(lines):
+                    cand = lines[i + j]
+                    if cand not in ["確認する", "空席あり", "売切れ", "チケットをさがす"]:
+                        away_team = cand
+                        break
+
+        if not away_team and ("vs" in line.lower()):
+            vs_match = re.search(r"(?:(.+?)\s*)?vs\s*(.+)", line, re.IGNORECASE)
+            if vs_match:
+                if vs_match.group(1) and not home_team:
+                    home_team = vs_match.group(1).strip()
+                if vs_match.group(2):
+                    away_team = vs_match.group(2).strip()
+
+    full_date = f"{date_str}{day_str}"
+    if time_str:
+        full_date = f"{full_date} {time_str}".strip()
+
+    parts = []
+    if full_date:
+        parts.append(f"📅 {full_date}")
+    if home_team and away_team:
+        parts.append(f"🆚 {home_team} vs {away_team}")
+    elif away_team:
+        parts.append(f"🆚 vs {away_team}")
+
+    if parts:
+        return " ｜ ".join(parts)
+    if page_title:
+        return normalize_text(page_title)
+    return "対象試合"
+
+
 def main():
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage"]
         )
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
         context = browser.new_context(
             locale="ja-JP",
             viewport={"width": 1280, "height": 800},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            user_agent=ua
         )
         page = context.new_page()
 
         for url in TARGET_URLS:
             try:
-                print(f"チェック中: {url}")
-                page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                time.sleep(5)
+                print(f"\nチェック中: {url}")
+                page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                time.sleep(4)
                 close_cookie_popup(page)
 
-                body_text = page.inner_text("body")
+                # 画面下部の要素まで読み込むため軽くスクロール
+                for _ in range(5):
+                    page.mouse.wheel(0, 800)
+                    time.sleep(0.4)
 
-                # ページ自体が正しく読み込まれているか確認（通信エラー画面などの誤検知防止）
-                if len(body_text.strip()) < 100:
-                    print("⚠️ ページの読み込みが不完全なためスキップします")
-                    continue
+                body_text = normalize_text(page.inner_text("body"))
+                page_title = page.title()
+                match_info = extract_match_details(body_text, page_title)
 
-                if SOLD_OUT_MESSAGE in body_text:
-                    print(f"変化なし（「{SOLD_OUT_MESSAGE}」のまま）")
+                # 「確認する」「チケットをさがす」「空席あり」「残りわずか」など購入導線があるか判定
+                has_no_seat = any(word in body_text for word in NO_SEAT_WORDS)
+                has_available_btn = any(
+                    ok in body_text
+                    for ok in ["空席あり", "残りわずか", "チケットをさがす", "円/枚"]
+                )
+
+                if has_available_btn and not has_no_seat:
+                    print(f"🎉 空席・販売を検知しました！: {match_info}")
+                    msg_lines = [
+                        "🏀【B.LEAGUEチケット】空席・販売を検知しました！",
+                        "",
+                        "【試合情報】",
+                        match_info,
+                        "",
+                        "【購入・確認ページ】",
+                        url,
+                    ]
+                    send_line_notification("\n".join(msg_lines))
                 else:
-                    # 売り切れ表示が消えて、購入ボタンや空席表示が出ているか確認
-                    found = [w for w in AVAILABLE_INDICATORS if w in body_text]
-                    if found:
-                        print(f"🎉 空席・リセール復活を検知しました！: {found}")
-                        msg = (
-                            f"🎫 チケットの空席・リセールが復活しました！\n"
-                            f"（「{SOLD_OUT_MESSAGE}」が解除されました）\n\n"
-                            f"今すぐ購入画面へ：\n{url}"
-                        )
-                        send_line_notification(msg)
-                    else:
-                        print("変化なし（購入可能ボタン未表示）")
-            except Exception as e:
-                print(f"⚠️ エラー: {e}")
+                    print(f"   ✅ 空席なし（変化なし）: {match_info}")
 
-            time.sleep(3)
+            except Exception as e:
+                print(f"⚠️ チェック中にエラー ({url}): {e}")
+
+            time.sleep(2)
 
         browser.close()
+
 
 if __name__ == "__main__":
     main()

@@ -389,6 +389,7 @@ def main():
             f"{matches_text}"
         )
         send_discord(heartbeat_msg)
+        send_line(heartbeat_msg)
         new_state["_last_heartbeat_date"] = today_str
         print(f"💚 本日（{today_str}）の生存確認通知を送信しました")
     elif last_heartbeat:
@@ -399,3 +400,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+# END
